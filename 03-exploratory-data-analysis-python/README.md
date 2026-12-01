@@ -15,7 +15,7 @@
 - Seaborn
 
 ## Project Status
-Dataset validation completed. Exploratory data analysis of the monthly financial summary completed.
+Dataset validation completed. Exploratory data analysis of the monthly financial summary and of the transaction-level data completed.
 
 ## Dataset Validation
 
@@ -44,7 +44,7 @@ The following checks were performed:
 
 The validation process confirmed that the dataset dimensions and financial consistency checks matched the expected results.
 
-## Exploratory Data Analysis
+## Exploratory Data Analysis – Monthly Summary
 
 The exploratory analysis uses the monthly financial summary (60 months, January 2021 – December 2025) and is documented in `notebooks/02_exploratory_data_analysis.ipynb`.
 
@@ -69,7 +69,31 @@ The exploratory analysis uses the monthly financial summary (60 months, January 
 - Transaction volume was stable across years, so revenue changes are mainly associated with the average transaction value
 - Outliers identified: March 2024 (high revenue and average transaction value) and December 2024 (high expenses)
 
+## Exploratory Data Analysis – Transaction Level
+
+The transaction-level analysis uses the transactions (5,000 records), customers (350) and suppliers (90) datasets and is documented in `notebooks/03_transaction_level_eda.ipynb`.
+
+### Analyses Performed
+
+- Dataset preparation and reconciliation with the monthly summary
+- Revenue and expenses overview
+- Category analysis
+- Regional analysis (revenue, expenses and net margin)
+- Customer segment, industry, risk band and customer concentration analysis
+- Sales channel analysis
+- Payment status and days late analysis
+- Late payment analysis by payment method, payment terms, risk band, transaction amount and other characteristics
+
+### Key Results
+
+- Software Services, Product Sales and Consulting Services generate approximately 75% of revenue
+- Personnel is the main expense category (24.1% of expenses)
+- The Southeast concentrates 42.2% of revenue; the Northeast has the highest net margin (66.50%) and the Central-West the lowest (44.66%)
+- Enterprise and Mid-Market customers generate approximately 71% of revenue, and the top 10 customers represent only 7.58%
+- Overall late payment rate: 15.06%, with an average delay of approximately 22 days
+- Counterparty risk band is the factor most associated with late payments (7.7% for Low risk against 28.7% for High risk), followed by payment method (20.0% for Boleto against 10.5% for PIX)
+
 ### Next Steps
 
-- Analyze the transaction-level dataset by category, region and customer segment.
-- Investigate payment delays and the late payment target variable.
+- Test statistically whether the differences between groups are significant.
+- Use the findings in the SQL, Power BI, statistical analysis and predictive analytics projects.
