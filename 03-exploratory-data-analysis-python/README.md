@@ -15,7 +15,7 @@
 - Seaborn
 
 ## Project Status
-Dataset validation completed. Exploratory data analysis of the monthly financial summary and of the transaction-level data completed.
+Dataset validation completed. Exploratory data analysis of the monthly financial summary and of the transaction-level data, and the time-based segment analysis, completed.
 
 ## Dataset Validation
 
@@ -92,6 +92,28 @@ The transaction-level analysis uses the transactions (5,000 records), customers 
 - Enterprise and Mid-Market customers generate approximately 71% of revenue, and the top 10 customers represent only 7.58%
 - Overall late payment rate: 15.06%, with an average delay of approximately 22 days
 - Counterparty risk band is the factor most associated with late payments (7.7% for Low risk against 28.7% for High risk), followed by payment method (20.0% for Boleto against 10.5% for PIX)
+
+## Time-Based Segment Analysis
+
+This analysis combines the time dimension with categories, regions, customer segments, sales channels and payment behavior. It is documented in `notebooks/04_time_and_segment_analysis.ipynb`.
+
+### Analyses Performed
+
+- Revenue by category over time
+- Expenses by category and their relationship with the net margin decline
+- Regional evolution of revenue, expenses and net margin
+- Customer segment and sales channel evolution
+- Drill-down of the outlier months (March 2024 and December 2024)
+- Late payment behavior over time by risk band and payment method
+
+### Key Results
+
+- Expenses increased from 36.8% of revenue (2021) to 48.2% (2025), with a broad-based increase; Taxes and Fees grew the most (+119%)
+- The 2025 revenue decline was concentrated in Product Sales and Training
+- The South and North grew fastest in revenue, while the net margin of the Southeast fell from 69.5% to 53.7% and of the Northeast from 77.5% to 62.9%
+- Direct Sales lost revenue share (34.5% to 28.4%), while Website and Referral gained
+- March 2024 was influenced by a few large sales; December 2024 reflects a broad increase in costs
+- The late payment rate was stable over time (13.6% to 16.4%), and the risk band and payment method effects appear consistently across the years
 
 ### Next Steps
 
