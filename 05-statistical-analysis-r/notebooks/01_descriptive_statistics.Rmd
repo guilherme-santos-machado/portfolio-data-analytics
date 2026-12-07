@@ -1,0 +1,280 @@
+---
+title: "Descriptive Statistics"
+subtitle: "Financial Dataset"
+output:
+  html_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 12, fig.height = 6)
+options(width = 120)
+```
+
+## Project Overview
+
+This report presents the descriptive statistics of a fictional financial dataset covering the period from January 2021 to December 2025. It is the first step of the statistical analysis, which builds on the exploratory analysis developed in Python.
+
+### Objectives
+
+- Describe the location, dispersion and shape of transaction values.
+- Compare transaction values between groups.
+- Describe payment delays.
+- Evaluate whether the main variables follow a normal distribution, which guides the choice of statistical tests.
+
+### Methodological Notes
+
+- Cancelled transactions are excluded from the analysis of financial amounts.
+- Amounts are net values (gross amount minus discount plus tax) in Brazilian reais (BRL).
+- Days late are described only for late payments.
+- The dataset is synthetic, so findings reflect its data-generating process and not a real business.
+
+```{r libraries}
+# Data manipulation and visualization
+library(dplyr)
+library(readr)
+library(tidyr)
+library(ggplot2)
+
+theme_set(theme_minimal(base_size = 13))
+```
+
+## 1. Dataset Preparation
+
+This section loads the datasets and prepares the data used in the analysis.
+
+```{r load-data}
+# Load datasets
+transactions <- read_csv("../../data/raw/financial_transactions.csv")
+customers <- read_csv("../../data/raw/customers.csv")
+monthly_summary <- read_csv("../../data/processed/monthly_financial_summary.csv")
+
+# Exclude cancelled transactions and add the customer segment
+active <- transactions %>%
+  filter(payment_status != "Cancelled") %>%
+  left_join(select(customers, customer_id, customer_segment), by = "customer_id")
+
+cat("Total transactions:", nrow(transactions), "\n")
+cat("Active transactions:", nrow(active), "\n")
+```
+
+## 2. Transaction Values
+
+This section describes the location, dispersion and shape of transaction values for revenue and expenses.
+
+The coefficient of variation (CV) measures the dispersion relative to the mean. Positive skewness indicates a longer right tail, and excess kurtosis above zero indicates heavier tails than a normal distribution.
+
+```{r describe-function}
+# Function to calculate descriptive statistics
+describe_values <- function(data, variable) {
+  data %>%
+    summarise(
+      n = n(),
+      mean = mean({{ variable }}),
+      median = median({{ variable }}),
+      sd = sd({{ variable }}),
+      q1 = quantile({{ variable }}, 0.25),
+      q3 = quantile({{ variable }}, 0.75),
+      min = min({{ variable }}),
+      max = max({{ variable }}),
+      cv_pct = sd / mean * 100,
+      skewness = mean(({{ variable }} - mean({{ variable }}))^3) /
+        mean(({{ variable }} - mean({{ variable }}))^2)^1.5,
+      excess_kurtosis = mean(({{ variable }} - mean({{ variable }}))^4) /
+        mean(({{ variable }} - mean({{ variable }}))^2)^2 - 3,
+      .groups = "drop"
+    )
+}
+```
+
+```{r values-by-type}
+# Descriptive statistics by transaction type
+values_by_type <- active %>%
+  group_by(transaction_type) %>%
+  describe_values(net_amount_brl)
+
+as.data.frame(values_by_type)
+```
+
+```{r histogram-values}
+# Distribution of transaction values
+ggplot(active, aes(x = net_amount_brl)) +
+  geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+  facet_wrap(~transaction_type, scales = "free_y") +
+  labs(title = "Distribution of Transaction Values (2021-2025)",
+       x = "Net Amount (BRL)", y = "Number of Transactions")
+```
+
+```{r histogram-log-values}
+# Distribution of transaction values on a logarithmic scale
+ggplot(active, aes(x = net_amount_brl)) +
+  geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+  scale_x_log10(labels = scales::label_comma()) +
+  facet_wrap(~transaction_type, scales = "free_y") +
+  labs(title = "Distribution of Transaction Values (Log Scale)",
+       x = "Net Amount (BRL, log scale)", y = "Number of Transactions")
+```
+
+### Key Findings
+
+Revenue transactions have a higher mean (R$ 10,254.77) and median (R$ 8,352.70) than expense transactions (R$ 7,326.37 and R$ 6,173.25).
+
+Both distributions are strongly right-skewed (skewness of 2.03 for revenue and 2.14 for expenses) with heavy tails (excess kurtosis above 7). The mean is considerably higher than the median, so the median is a better measure of the typical transaction.
+
+The relative dispersion is similar in both groups (CV of 68.8% for revenue and 65.5% for expenses). On the logarithmic scale, the distributions become approximately symmetric.
+
+## 3. Revenue Values by Group
+
+This section compares revenue transaction values between customer segments and regions.
+
+```{r values-by-segment}
+revenue <- filter(active, transaction_type == "Revenue")
+
+# Descriptive statistics by customer segment
+values_by_segment <- revenue %>%
+  group_by(customer_segment) %>%
+  describe_values(net_amount_brl) %>%
+  arrange(desc(median))
+
+as.data.frame(values_by_segment)
+```
+
+```{r values-by-region}
+# Descriptive statistics by region
+values_by_region <- revenue %>%
+  group_by(region) %>%
+  describe_values(net_amount_brl) %>%
+  arrange(desc(median))
+
+as.data.frame(values_by_region)
+```
+
+```{r boxplot-segment}
+# Revenue values by customer segment
+ggplot(revenue, aes(x = reorder(customer_segment, net_amount_brl, median),
+                    y = net_amount_brl)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6) +
+  scale_y_log10(labels = scales::label_comma()) +
+  labs(title = "Revenue Values by Customer Segment",
+       x = "Customer Segment", y = "Net Amount (BRL, log scale)")
+```
+
+### Key Findings
+
+Customer segments have clearly different transaction values. The median revenue transaction is R$ 15,708.28 for Enterprise, R$ 9,673.82 for Mid-Market, R$ 6,121.11 for Small Business and R$ 4,264.83 for Individual customers.
+
+Within each segment the relative dispersion is lower (CV of approximately 50%) than in the total revenue (68.8%), which indicates that the segment explains part of the variability of transaction values.
+
+Regions are very similar, with medians between R$ 7,775.59 and R$ 8,418.80. The higher skewness and kurtosis of the North and South are influenced by a few very large transactions.
+
+## 4. Payment Delays
+
+This section describes the number of days late among late payments.
+
+```{r days-late}
+# Descriptive statistics of days late
+late_payments <- filter(transactions, late_payment_flag == 1)
+
+as.data.frame(describe_values(late_payments, days_late))
+```
+
+```{r histogram-days-late}
+# Distribution of days late
+ggplot(late_payments, aes(x = days_late)) +
+  geom_histogram(binwidth = 3, boundary = 0.5, fill = "steelblue", color = "white") +
+  labs(title = "Distribution of Days Late (Late Payments Only)",
+       x = "Days Late", y = "Number of Transactions")
+```
+
+### Key Findings
+
+Late payments are delayed by 22.43 days on average (median of 22 days), ranging from 1 to 45 days.
+
+The distribution is symmetric (skewness of 0.05) and flatter than a normal distribution (excess kurtosis of -1.22), which means that delays are spread across the whole range without a typical value.
+
+## 5. Monthly Financial Results
+
+This section describes the 60 monthly observations of revenue, expenses and net result.
+
+```{r monthly-statistics}
+# Descriptive statistics of monthly results
+monthly_long <- monthly_summary %>%
+  pivot_longer(c(revenue_brl, expenses_brl, net_result_brl),
+               names_to = "variable", values_to = "value")
+
+monthly_statistics <- monthly_long %>%
+  group_by(variable) %>%
+  describe_values(value)
+
+as.data.frame(monthly_statistics)
+```
+
+### Key Findings
+
+Monthly revenue averaged R$ 526,924 with the lowest relative dispersion (CV of 19.5%). Expenses (CV of 29.4%) and net result (CV of 35.1%) are more volatile.
+
+All three monthly variables have mild positive skewness, with revenue showing the highest value (0.72).
+
+## 6. Normality Assessment
+
+This section evaluates normality with the Shapiro-Wilk test and Q-Q plots. The null hypothesis of the test is that the data follow a normal distribution, and it is rejected when the p-value is below 0.05.
+
+With thousands of observations, the test detects even small deviations, so the Q-Q plot should also be considered.
+
+```{r shapiro-transactions}
+# Shapiro-Wilk test for transaction values (original and log scale)
+active %>%
+  group_by(transaction_type) %>%
+  summarise(
+    w_original = shapiro.test(net_amount_brl)$statistic,
+    p_original = shapiro.test(net_amount_brl)$p.value,
+    w_log = shapiro.test(log(net_amount_brl))$statistic,
+    p_log = shapiro.test(log(net_amount_brl))$p.value
+  ) %>%
+  as.data.frame()
+```
+
+```{r shapiro-monthly}
+# Shapiro-Wilk test for monthly results
+monthly_long %>%
+  group_by(variable) %>%
+  summarise(
+    w = shapiro.test(value)$statistic,
+    p_value = shapiro.test(value)$p.value
+  ) %>%
+  as.data.frame()
+```
+
+```{r qq-plot}
+# Q-Q plot of log transaction values
+ggplot(active, aes(sample = log(net_amount_brl))) +
+  stat_qq(alpha = 0.4) +
+  stat_qq_line(color = "red") +
+  facet_wrap(~transaction_type) +
+  labs(title = "Q-Q Plot of Log Transaction Values",
+       x = "Theoretical Quantiles", y = "Sample Quantiles")
+```
+
+### Key Findings
+
+Transaction values do not follow a normal distribution in their original scale (p-value practically zero for revenue and expenses).
+
+After the logarithmic transformation, normality is not rejected for expenses (p = 0.41). For revenue, it is still rejected at the 5% level (p = 0.028), but the W statistic of 0.999 indicates a very small deviation that is detected because of the large sample.
+
+Among the monthly results, normality is not rejected for expenses (p = 0.23) and net result (p = 0.53), but it is rejected for revenue (p = 0.036).
+
+## 7. Conclusions
+
+### Main Insights
+
+- Transaction values are right-skewed, so medians and logarithmic transformations are more appropriate than raw means.
+- The customer segment differentiates transaction values clearly, while regions are very similar.
+- Late payment delays are spread evenly between 1 and 45 days.
+- Monthly revenue is more stable than expenses and net result.
+
+### Implications for the Next Analyses
+
+- Comparisons of transaction values between groups should use the logarithmic scale or non-parametric tests, such as Kruskal-Wallis.
+- Correlations involving skewed variables should be checked with the Spearman coefficient in addition to Pearson.
+- The next step is to test statistically the differences identified in the exploratory analysis, especially late payment rates by risk band and payment method.
