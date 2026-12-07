@@ -1,8 +1,10 @@
 ---
 title: "Descriptive Statistics"
-subtitle: "Financial Dataset"
+subtitle: Financial Dataset
 output:
   html_document:
+    toc: true
+  pdf_document:
     toc: true
 ---
 
