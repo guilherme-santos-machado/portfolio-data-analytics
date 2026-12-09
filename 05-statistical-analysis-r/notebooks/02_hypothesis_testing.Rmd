@@ -1,0 +1,493 @@
+---
+title: "Hypothesis Testing"
+subtitle: Financial Dataset
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 12, fig.height = 6)
+options(width = 120)
+```
+
+## Project Overview
+
+This report tests statistically the differences identified in the exploratory analysis of the fictional financial dataset (January 2021 to December 2025). It uses the findings of the descriptive statistics report to choose appropriate tests.
+
+### Objectives
+
+- Test whether late payment rates differ between risk bands, payment methods and other characteristics.
+- Test whether transaction values differ between customer segments, regions and transaction types.
+- Test whether the net margin changed between 2021 and 2025.
+- Quantify the size of the effects, and not only their statistical significance.
+
+### Methodological Notes
+
+- The significance level is 0.05. When many comparisons are made, p-values are adjusted with the Holm method.
+- Transaction values are right-skewed, so group comparisons use the Kruskal-Wallis and Wilcoxon tests, and parametric tests are applied to the logarithm of the values as a confirmation.
+- Late payment rates are compared with chi-square tests. Effect sizes are measured with Cramér's V (0.1 small, 0.3 medium, 0.5 large).
+- With thousands of observations, small differences may be statistically significant without being relevant for the business, so effect sizes are always reported.
+- Cancelled transactions are excluded. Late payment tests use only transactions with an observed outcome.
+- The dataset is synthetic, so findings reflect its data-generating process and not a real business.
+
+```{r libraries}
+# Data manipulation, visualization and model outputs
+library(dplyr)
+library(readr)
+library(tidyr)
+library(ggplot2)
+library(broom)
+
+theme_set(theme_minimal(base_size = 13))
+```
+
+## 1. Dataset Preparation
+
+This section loads the datasets, adds customer and supplier attributes to each transaction and creates the subsets used in the tests.
+
+```{r load-data}
+# Load datasets
+transactions <- read_csv("../../data/raw/financial_transactions.csv")
+customers <- read_csv("../../data/raw/customers.csv")
+suppliers <- read_csv("../../data/raw/suppliers.csv")
+monthly_summary <- read_csv("../../data/processed/monthly_financial_summary.csv")
+
+# Add customer and supplier attributes and time columns
+df <- transactions %>%
+  left_join(select(customers, customer_id, customer_segment, customer_risk_band),
+            by = "customer_id") %>%
+  left_join(select(suppliers, supplier_id, supplier_risk_band),
+            by = "supplier_id") %>%
+  mutate(
+    counterparty_risk_band = factor(
+      coalesce(customer_risk_band, supplier_risk_band),
+      levels = c("Low", "Medium", "High")
+    ),
+    year = as.integer(format(transaction_date, "%Y"))
+  )
+
+# Subsets used in the tests
+active <- filter(df, payment_status != "Cancelled")
+revenue <- filter(active, transaction_type == "Revenue")
+
+outcomes <- df %>%
+  filter(!is.na(late_payment_flag)) %>%
+  mutate(amount_quartile = ntile(net_amount_brl, 4))
+
+cat("Active transactions:", nrow(active), "\n")
+cat("Transactions with observed payment outcome:", nrow(outcomes), "\n")
+```
+
+## 2. Late Payment Rate by Risk Band
+
+This section tests whether the late payment rate depends on the counterparty risk band.
+
+- **H0:** the late payment rate is the same in all risk bands.
+- **H1:** at least one risk band has a different late payment rate.
+
+```{r helper-functions}
+# Function to calculate the late payment rate with a 95% confidence interval
+late_rate_ci <- function(data, variable) {
+  data %>%
+    group_by(group = as.character({{ variable }})) %>%
+    summarise(transactions = n(), late_payments = sum(late_payment_flag),
+              .groups = "drop") %>%
+    rowwise() %>%
+    mutate(
+      late_rate_pct = late_payments / transactions * 100,
+      ci_low = prop.test(late_payments, transactions)$conf.int[1] * 100,
+      ci_high = prop.test(late_payments, transactions)$conf.int[2] * 100
+    ) %>%
+    ungroup()
+}
+
+# Function to run a chi-square test of independence with Cramér's V
+chi_square_test <- function(data, variable) {
+  contingency <- table(data[[variable]], data$late_payment_flag)
+  test <- suppressWarnings(chisq.test(contingency))
+
+  tibble(
+    factor = variable,
+    chi_square = unname(test$statistic),
+    df = unname(test$parameter),
+    p_value = test$p.value,
+    cramers_v = sqrt(unname(test$statistic) /
+                       (sum(contingency) * (min(dim(contingency)) - 1))),
+    min_expected_count = min(test$expected)
+  )
+}
+```
+
+```{r risk-band-rates}
+# Late payment rate by counterparty risk band
+risk_rates <- late_rate_ci(outcomes, counterparty_risk_band) %>%
+  mutate(group = factor(group, levels = c("Low", "Medium", "High"))) %>%
+  arrange(group)
+
+as.data.frame(risk_rates)
+```
+
+```{r risk-band-test}
+# Chi-square test of independence
+as.data.frame(chi_square_test(outcomes, "counterparty_risk_band"))
+```
+
+```{r risk-band-pairwise}
+# Pairwise comparisons with Holm adjustment
+pairwise.prop.test(setNames(risk_rates$late_payments, risk_rates$group),
+                   risk_rates$transactions, p.adjust.method = "holm")
+```
+
+```{r risk-band-plot}
+# Late payment rate by risk band with 95% confidence intervals
+ggplot(risk_rates, aes(x = group, y = late_rate_pct)) +
+  geom_col(fill = "steelblue", width = 0.6) +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.2) +
+  labs(title = "Late Payment Rate by Counterparty Risk Band",
+       x = "Risk Band", y = "Late Payment Rate (%)")
+```
+
+### Key Findings
+
+The null hypothesis is rejected (chi-square = 194.06, df = 2, p < 0.001): the late payment rate depends on the counterparty risk band.
+
+The late payment rate is 7.70% for Low risk (95% CI: 6.59% to 8.97%), 17.80% for Medium risk (16.22% to 19.49%) and 28.68% for High risk (25.29% to 32.33%). All pairwise differences are significant after the Holm adjustment, and the confidence intervals do not overlap.
+
+The association has a Cramér's V of 0.20, which is the strongest among the characteristics analyzed in this report.
+
+## 3. Late Payment Rate by Payment Method
+
+This section tests whether the late payment rate depends on the payment method.
+
+- **H0:** the late payment rate is the same for all payment methods.
+- **H1:** at least one payment method has a different late payment rate.
+
+```{r method-rates}
+# Late payment rate by payment method
+method_rates <- late_rate_ci(outcomes, payment_method) %>%
+  arrange(desc(late_rate_pct))
+
+as.data.frame(method_rates)
+```
+
+```{r method-test}
+# Chi-square test of independence
+as.data.frame(chi_square_test(outcomes, "payment_method"))
+```
+
+```{r method-pairwise}
+# Pairwise comparisons with Holm adjustment
+pairwise.prop.test(setNames(method_rates$late_payments, method_rates$group),
+                   method_rates$transactions, p.adjust.method = "holm") %>%
+  tidy() %>%
+  arrange(p.value) %>%
+  as.data.frame()
+```
+
+```{r method-boleto-pix}
+# Difference between Boleto and PIX with a 95% confidence interval
+boleto <- filter(method_rates, group == "Boleto")
+pix <- filter(method_rates, group == "PIX")
+
+prop.test(c(boleto$late_payments, pix$late_payments),
+          c(boleto$transactions, pix$transactions)) %>%
+  tidy() %>%
+  as.data.frame()
+```
+
+```{r method-plot}
+# Late payment rate by payment method with 95% confidence intervals
+ggplot(method_rates, aes(x = reorder(group, late_rate_pct), y = late_rate_pct)) +
+  geom_col(fill = "steelblue", width = 0.6) +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.2) +
+  coord_flip() +
+  labs(title = "Late Payment Rate by Payment Method",
+       x = "Payment Method", y = "Late Payment Rate (%)")
+```
+
+### Key Findings
+
+The null hypothesis is rejected (chi-square = 41.34, df = 4, p < 0.001): the late payment rate depends on the payment method.
+
+Boleto has the highest rate (20.04%, 95% CI: 17.69% to 22.61%) and PIX the lowest (10.50%, 8.84% to 12.42%). The difference between Boleto and PIX is 9.54 percentage points (95% CI: 6.47 to 12.61).
+
+After the Holm adjustment, PIX is significantly lower than Boleto (p < 0.001) and Bank Transfer (p < 0.001), and Credit Card is significantly lower than Boleto (p = 0.010). The other pairs, including Bank Transfer versus Boleto (p = 0.068), are not significantly different.
+
+The effect size is small (Cramér's V = 0.09), so the payment method is a statistically clear but moderate factor.
+
+## 4. Late Payment Rate by Other Characteristics
+
+This section applies the same test to the other characteristics explored previously and compares the effect sizes of all factors.
+
+Since several tests are performed, the p-values are adjusted with the Holm method.
+
+```{r all-factors}
+# Chi-square tests for all factors
+factors <- c("counterparty_risk_band", "payment_method", "payment_terms_days",
+             "amount_quartile", "region", "sales_channel", "installment_total",
+             "is_recurring", "transaction_type", "year")
+
+factor_tests <- bind_rows(lapply(factors, function(f) chi_square_test(outcomes, f))) %>%
+  mutate(p_value_holm = p.adjust(p_value, method = "holm"),
+         significant = p_value_holm < 0.05) %>%
+  arrange(desc(cramers_v))
+
+as.data.frame(factor_tests)
+```
+
+```{r factors-plot}
+# Effect size of each factor
+ggplot(factor_tests, aes(x = reorder(factor, cramers_v), y = cramers_v,
+                         fill = significant)) +
+  geom_col(width = 0.6) +
+  coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "grey70"),
+                    labels = c("TRUE" = "Significant", "FALSE" = "Not significant")) +
+  labs(title = "Association with Late Payment (Cramér's V)",
+       x = "Factor", y = "Cramér's V", fill = "")
+```
+
+```{r trend-terms}
+# Trend in the late payment rate with longer payment terms
+terms_rates <- late_rate_ci(outcomes, payment_terms_days) %>%
+  mutate(terms = as.numeric(group)) %>%
+  arrange(terms)
+
+as.data.frame(terms_rates)
+
+prop.trend.test(terms_rates$late_payments, terms_rates$transactions,
+                score = terms_rates$terms) %>%
+  tidy() %>%
+  as.data.frame()
+```
+
+### Key Findings
+
+Only the counterparty risk band and the payment method are significantly associated with late payments after the Holm adjustment. The remaining characteristics have very small effects (Cramér's V of 0.035 or less) and are not significant: sales channel (p = 0.42), transaction amount quartile (p = 0.16), installments (p = 0.35), payment terms (p = 0.53), region (p = 0.43), year (p = 0.45) and recurring transactions (p = 0.76).
+
+Revenue transactions (15.8%) have a late payment rate slightly higher than expense transactions (13.7%), but the difference is not significant at the 5% level (p = 0.052 before and 0.42 after the adjustment).
+
+The trend test does not confirm that longer payment terms increase the late payment rate (p = 0.166), and the rate is stable between years.
+
+Therefore, some differences observed in the exploratory analysis (for example, the sales channel Referral with 17.7% or the highest amount quartile with 17.1%) are compatible with random variation.
+
+## 5. Transaction Values by Customer Segment and Region
+
+This section tests whether revenue transaction values differ between customer segments and between regions.
+
+- **H0:** the distribution of revenue transaction values is the same in all groups.
+- **H1:** at least one group has a different distribution.
+
+The Kruskal-Wallis test is used because values are right-skewed. The effect size is the epsilon squared, which represents the share of the variability associated with the groups.
+
+```{r kruskal-function}
+# Function to run the Kruskal-Wallis test and the ANOVA on log values
+compare_groups <- function(data, group_variable) {
+  formula_original <- as.formula(paste("net_amount_brl ~", group_variable))
+  formula_log <- as.formula(paste("log(net_amount_brl) ~", group_variable))
+
+  kruskal <- kruskal.test(formula_original, data = data)
+  anova_log <- summary(aov(formula_log, data = data))[[1]]
+
+  tibble(
+    group_variable = group_variable,
+    kruskal_h = unname(kruskal$statistic),
+    kruskal_df = unname(kruskal$parameter),
+    kruskal_p = kruskal$p.value,
+    epsilon_squared = unname(kruskal$statistic) / (nrow(data) - 1),
+    anova_log_f = anova_log$`F value`[1],
+    anova_log_p = anova_log$`Pr(>F)`[1]
+  )
+}
+
+revenue_group_tests <- bind_rows(
+  compare_groups(revenue, "customer_segment"),
+  compare_groups(revenue, "region"),
+  compare_groups(revenue, "category"),
+  compare_groups(revenue, "sales_channel")
+)
+
+as.data.frame(revenue_group_tests)
+```
+
+```{r segment-pairwise}
+# Pairwise Wilcoxon tests between customer segments with Holm adjustment
+pairwise.wilcox.test(revenue$net_amount_brl, revenue$customer_segment,
+                     p.adjust.method = "holm")
+```
+
+```{r segment-tukey}
+# Tukey HSD on log values: differences between segments (ratio of geometric means)
+segment_tukey <- TukeyHSD(aov(log(net_amount_brl) ~ customer_segment, data = revenue)) %>%
+  tidy() %>%
+  mutate(ratio = exp(estimate), ratio_low = exp(conf.low), ratio_high = exp(conf.high)) %>%
+  select(contrast, ratio, ratio_low, ratio_high, adj.p.value)
+
+as.data.frame(segment_tukey)
+```
+
+```{r segment-plot}
+# Revenue transaction values by customer segment
+ggplot(revenue, aes(x = reorder(customer_segment, net_amount_brl, median),
+                    y = net_amount_brl)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6) +
+  scale_y_log10(labels = scales::label_comma()) +
+  labs(title = "Revenue Transaction Values by Customer Segment",
+       x = "Customer Segment", y = "Net Amount (BRL, log scale)")
+```
+
+### Key Findings
+
+Transaction values differ significantly between customer segments (Kruskal-Wallis H = 1,292.0, df = 3, p < 0.001). The epsilon squared of 0.42 indicates a large effect, and the segment is associated with a considerable part of the variability of values. All pairwise comparisons are significant.
+
+On the logarithmic scale, the typical revenue transaction of Individual customers is approximately 28% of the Enterprise value (95% CI: 25% to 30%), Small Business 40% (37% to 42%) and Mid-Market 64% (60% to 68%).
+
+There is no evidence that revenue transaction values differ between regions (p = 0.35), categories (p = 0.63) or sales channels (p = 0.88). The effect sizes are practically zero (epsilon squared below 0.002), and the parametric tests on log values lead to the same conclusions.
+
+## 6. Revenue and Expense Transaction Values
+
+This section tests whether revenue transactions have higher values than expense transactions.
+
+- **H0:** the distributions of revenue and expense values are the same.
+- **H1:** revenue values are different from expense values.
+
+```{r revenue-vs-expense}
+# Revenue is the first level, so differences are revenue minus expense
+active_types <- active %>%
+  mutate(transaction_type = factor(transaction_type, levels = c("Revenue", "Expense")))
+
+# Wilcoxon rank-sum test
+wilcox.test(net_amount_brl ~ transaction_type, data = active_types, conf.int = TRUE) %>%
+  tidy() %>%
+  as.data.frame()
+
+# Welch t-test on log values
+log_test <- t.test(log(net_amount_brl) ~ transaction_type, data = active_types)
+as.data.frame(tidy(log_test))
+
+# Cohen's d on log values
+log_values <- active_types %>%
+  group_by(transaction_type) %>%
+  summarise(mean = mean(log(net_amount_brl)), sd = sd(log(net_amount_brl)), n = n())
+
+pooled_sd <- sqrt(sum((log_values$n - 1) * log_values$sd^2) / (sum(log_values$n) - 2))
+cohens_d <- (log_values$mean[1] - log_values$mean[2]) / pooled_sd
+
+cat("Cohen's d (revenue minus expense, log scale):", round(cohens_d, 3), "
+")
+cat("Ratio of geometric means (revenue / expense):",
+    round(exp(log_values$mean[1] - log_values$mean[2]), 3), "
+")
+```
+
+### Key Findings
+
+Revenue transactions have significantly higher values than expense transactions (Wilcoxon p < 0.001). The estimated difference in location is R$ 2,032.90 (95% CI: R$ 1,781.53 to R$ 2,288.46).
+
+On the logarithmic scale, revenue transactions are approximately 37% higher than expense transactions (ratio of geometric means of 1.37, 95% CI of the difference in log values: 0.28 to 0.35). Cohen's d of 0.50 indicates a medium effect.
+
+## 7. Net Margin Over Time
+
+This section tests whether the monthly net margin changed over the period, which evaluates statistically the decline observed in the exploratory analysis. Two approaches are used: a comparison between the first and the last year (12 months each), and a trend test using the 60 months.
+
+- **H0:** the mean monthly net margin is the same in 2021 and 2025.
+- **H1:** the mean monthly net margin is different in 2021 and 2025.
+
+```{r margin-test}
+# Monthly net margin in 2021 and 2025
+margins <- monthly_summary %>%
+  mutate(year = as.integer(substr(month, 1, 4)),
+         net_margin_pct = net_result_brl / revenue_brl * 100) %>%
+  filter(year %in% c(2021, 2025))
+
+margins %>%
+  group_by(year) %>%
+  summarise(months = n(), mean_margin = mean(net_margin_pct),
+            median_margin = median(net_margin_pct), sd_margin = sd(net_margin_pct)) %>%
+  as.data.frame()
+
+# Welch t-test and Wilcoxon test
+as.data.frame(tidy(t.test(net_margin_pct ~ year, data = margins)))
+as.data.frame(tidy(wilcox.test(net_margin_pct ~ year, data = margins)))
+```
+
+```{r margin-plot}
+# Monthly net margin in 2021 and 2025
+ggplot(margins, aes(x = factor(year), y = net_margin_pct)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6) +
+  geom_jitter(width = 0.1, alpha = 0.7) +
+  labs(title = "Monthly Net Margin in 2021 and 2025",
+       x = "Year", y = "Net Margin (%)")
+```
+
+### Trend Test Using the 60 Months
+
+The Spearman correlation between the month index and each monthly variable tests whether there is a monotonic trend over time.
+
+- **H0:** there is no monotonic trend (correlation equal to zero).
+- **H1:** there is a monotonic trend.
+
+```{r trend-test}
+# Spearman trend test for monthly variables
+trend_data <- monthly_summary %>%
+  mutate(month_index = row_number(),
+         net_margin_pct = net_result_brl / revenue_brl * 100,
+         expense_ratio_pct = expenses_brl / revenue_brl * 100)
+
+trend_variables <- c("revenue_brl", "expenses_brl", "net_result_brl",
+                     "net_margin_pct", "expense_ratio_pct")
+
+bind_rows(lapply(trend_variables, function(v) {
+  test <- suppressWarnings(cor.test(trend_data$month_index, trend_data[[v]],
+                                    method = "spearman"))
+  tibble(variable = v, spearman_rho = unname(test$estimate), p_value = test$p.value)
+})) %>%
+  mutate(p_value_holm = p.adjust(p_value, method = "holm")) %>%
+  as.data.frame()
+```
+
+```{r trend-plot}
+# Monthly net margin over time with a linear trend line
+ggplot(trend_data, aes(x = month_index, y = net_margin_pct)) +
+  geom_line(color = "steelblue") +
+  geom_smooth(method = "lm", color = "red", se = TRUE) +
+  scale_x_continuous(breaks = seq(1, 60, by = 12),
+                     labels = c("2021", "2022", "2023", "2024", "2025")) +
+  labs(title = "Monthly Net Margin Over Time",
+       x = "Year", y = "Net Margin (%)")
+```
+
+### Key Findings
+
+The mean monthly net margin was 61.23% in 2021 and 51.17% in 2025, a difference of approximately 10.1 percentage points. However, this difference is not statistically significant (Welch t-test p = 0.153, 95% CI of the difference: -4.06 to 24.19; Wilcoxon p = 0.078), because the monthly margin varies considerably within each year (standard deviation of 19.0 and 13.7 percentage points) and each year has only 12 observations.
+
+The trend test with the 60 months confirms that expenses (Spearman rho = 0.43, adjusted p = 0.003) and revenue (rho = 0.36, adjusted p = 0.019) increased over time, but there is no trend in the net result (rho = 0.06, p = 0.66). The downward trend of the net margin (rho = -0.22) is not significant (adjusted p = 0.28).
+
+Therefore, the growth of expenses is statistically supported, but the decline of the net margin should be described as a tendency and not as a confirmed change, because it is not distinguishable from the normal monthly variability with the available data.
+
+## 8. Conclusions
+
+### Main Insights
+
+- The counterparty risk band is the strongest and most reliable predictor of late payments (7.70% for Low risk, 17.80% for Medium risk and 28.68% for High risk), followed by the payment method (20.04% for Boleto against 10.50% for PIX).
+- The other characteristics (region, sales channel, payment terms, installments, amount, recurrence and year) do not show significant differences in late payment rates.
+- Revenue transaction values depend strongly on the customer segment, but not on the region, category or sales channel.
+- Revenue transactions are significantly larger than expense transactions (approximately 37% higher on the logarithmic scale).
+- Expenses and revenue have a significant upward trend over the 60 months. The net margin decline is not statistically confirmed.
+
+### Limitations
+
+- Statistical significance depends on the sample size. Effects of small size, such as the payment method, are significant because of the large sample.
+- Transactions of the same customer or supplier are not fully independent, and monthly values may be autocorrelated, which can make the p-values optimistic.
+- The tests are bivariate. The factors may be related to each other, which is evaluated in the regression models.
+- The dataset is synthetic, so findings reflect its data-generating process and not a real business.
+
+### Implications for the Next Analyses
+
+- The correlation analysis should use the Spearman coefficient for skewed variables.
+- The regression models should include the risk band and the payment method as predictors of late payments, and the customer segment as a predictor of transaction values.
+- Variables without a significant association, such as region and sales channel, are candidates to be excluded from the predictive model.
