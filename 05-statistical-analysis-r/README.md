@@ -14,7 +14,7 @@
 - R Markdown
 
 ## Project Status
-In development. Descriptive statistics and hypothesis testing completed.
+In development. Descriptive statistics, hypothesis testing and correlation analysis completed.
 
 ## Descriptive Statistics
 
@@ -57,7 +57,27 @@ This analysis tests statistically the differences identified in the exploratory 
 - Expenses and revenue have a significant upward trend over the 60 months
 - The net margin decline from 2021 to 2025 is not statistically confirmed (p = 0.15 for the comparison of years and adjusted p = 0.28 for the trend test)
 
+## Correlation Analysis
+
+This analysis measures the relationships between monthly variables and between transaction characteristics. It is documented in `notebooks/03_correlation_analysis.Rmd`, with a PDF version in `notebooks/03_correlation_analysis.pdf`.
+
+### Analyses Performed
+
+- Monthly correlations (Pearson and Spearman, with confidence intervals and Holm adjustment)
+- Correlations of month-over-month changes, to remove the time trend
+- Autocorrelation of monthly series (ACF and Ljung-Box test)
+- Transaction-level correlations between amounts, rates, terms, installments and risk level
+- Correlation of transaction characteristics with late payments and with revenue values
+
+### Key Results
+
+- Monthly totals are strongly correlated with their own components (number and average value of transactions), as expected by construction
+- Monthly revenue and expenses have a weak correlation (r = 0.28) that is not significant after adjustment, and they are practically independent month to month
+- Part of the correlations between monthly variables is explained by the common growth over time
+- Monthly revenue has no significant autocorrelation (Ljung-Box p = 0.18), which limits forecasts based only on its own past
+- Apparent correlations between taxes, discounts and amounts disappear within each transaction type
+- The risk level is the only characteristic with a relevant correlation with late payments (rho = 0.20), and customer size is strongly correlated with revenue values (rho = 0.65)
+
 ### Next Steps
 
-- Correlation analysis.
 - Regression models.
