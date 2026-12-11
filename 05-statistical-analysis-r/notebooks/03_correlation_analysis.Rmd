@@ -1,0 +1,344 @@
+---
+title: "Correlation Analysis"
+subtitle: Financial Dataset
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 12, fig.height = 6)
+options(width = 120)
+```
+
+## Project Overview
+
+This report analyzes the relationships between the variables of the fictional financial dataset (January 2021 to December 2025), at the monthly and at the transaction level.
+
+### Objectives
+
+- Measure the strength, direction and significance of the relationships between monthly financial variables.
+- Verify whether these relationships remain after removing the time trend.
+- Evaluate whether monthly values are correlated with their own past (autocorrelation).
+- Identify which transaction characteristics are related to amounts and late payments, to support the regression models.
+
+### Methodological Notes
+
+- Pearson measures linear relationships, and Spearman measures monotonic relationships and is less sensitive to skewed values and outliers.
+- The significance level is 0.05, and p-values of multiple correlations are adjusted with the Holm method.
+- Reference for the absolute value of the coefficient: below 0.1 negligible, 0.1 to 0.3 weak, 0.3 to 0.5 moderate, above 0.5 strong.
+- Correlation does not imply causation.
+- Cancelled transactions are excluded.
+- The dataset is synthetic, so findings reflect its data-generating process and not a real business.
+
+```{r libraries}
+# Data manipulation and visualization
+library(dplyr)
+library(readr)
+library(tidyr)
+library(ggplot2)
+
+theme_set(theme_minimal(base_size = 13))
+```
+
+## 1. Dataset Preparation
+
+This section prepares a monthly dataset, with the number and average value of revenue and expense transactions, and a transaction-level dataset.
+
+```{r load-data}
+# Load datasets
+transactions <- read_csv("../../data/raw/financial_transactions.csv")
+customers <- read_csv("../../data/raw/customers.csv")
+suppliers <- read_csv("../../data/raw/suppliers.csv")
+
+# Transaction-level dataset with customer and supplier attributes
+active <- transactions %>%
+  filter(payment_status != "Cancelled") %>%
+  left_join(select(customers, customer_id, customer_segment, customer_risk_band),
+            by = "customer_id") %>%
+  left_join(select(suppliers, supplier_id, supplier_risk_band),
+            by = "supplier_id") %>%
+  mutate(month = format(transaction_date, "%Y-%m"))
+
+# Monthly dataset built from the transactions
+monthly <- active %>%
+  group_by(month) %>%
+  summarise(
+    revenue = sum(net_amount_brl[transaction_type == "Revenue"]),
+    expenses = sum(net_amount_brl[transaction_type == "Expense"]),
+    revenue_count = sum(transaction_type == "Revenue"),
+    expense_count = sum(transaction_type == "Expense"),
+    revenue_ticket = revenue / revenue_count,
+    expense_ticket = expenses / expense_count,
+    .groups = "drop"
+  ) %>%
+  arrange(month)
+
+cat("Months:", nrow(monthly), "\n")
+cat("Active transactions:", nrow(active), "\n")
+```
+
+## 2. Monthly Correlations
+
+This section calculates the correlations between monthly variables. The net result is not included because it is calculated from revenue and expenses, so its correlations are not independent findings.
+
+```{r correlation-function}
+# Function to calculate pairwise correlations with p-values
+correlation_pairs <- function(data, variables) {
+  pairs <- combn(variables, 2, simplify = FALSE)
+
+  bind_rows(lapply(pairs, function(pair) {
+    x <- data[[pair[1]]]
+    y <- data[[pair[2]]]
+    pearson_test <- cor.test(x, y, method = "pearson")
+    spearman_test <- cor.test(x, y, method = "spearman", exact = FALSE)
+
+    tibble(
+      variable_1 = pair[1],
+      variable_2 = pair[2],
+      pearson = unname(pearson_test$estimate),
+      pearson_low = pearson_test$conf.int[1],
+      pearson_high = pearson_test$conf.int[2],
+      pearson_p = pearson_test$p.value,
+      spearman = unname(spearman_test$estimate),
+      spearman_p = spearman_test$p.value
+    )
+  })) %>%
+    mutate(pearson_p_holm = p.adjust(pearson_p, method = "holm"),
+           spearman_p_holm = p.adjust(spearman_p, method = "holm")) %>%
+    arrange(desc(abs(pearson)))
+}
+
+monthly_variables <- c("revenue", "expenses", "revenue_count", "expense_count",
+                       "revenue_ticket", "expense_ticket")
+
+monthly_correlations <- correlation_pairs(monthly, monthly_variables)
+
+as.data.frame(monthly_correlations)
+```
+
+```{r correlation-heatmap, fig.width = 9, fig.height = 7}
+# Pearson correlation heatmap
+cor(monthly[monthly_variables]) %>%
+  as.data.frame() %>%
+  mutate(variable_1 = rownames(.)) %>%
+  pivot_longer(-variable_1, names_to = "variable_2", values_to = "correlation") %>%
+  mutate(variable_1 = factor(variable_1, levels = monthly_variables),
+         variable_2 = factor(variable_2, levels = rev(monthly_variables))) %>%
+  ggplot(aes(x = variable_1, y = variable_2, fill = correlation)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", correlation))) +
+  scale_fill_gradient2(low = "steelblue", mid = "white", high = "firebrick",
+                       limits = c(-1, 1)) +
+  labs(title = "Monthly Correlation Matrix (Pearson)", x = "", y = "") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+### Key Findings
+
+The strongest correlations are between each total and its own components: expenses with the number of expense transactions (r = 0.88) and with the average expense value (r = 0.81), and revenue with the average revenue value (r = 0.68) and with the number of revenue transactions (r = 0.65). These relationships are expected, since each total is the number of transactions multiplied by the average value.
+
+The number and the average value of revenue transactions are not correlated (r = -0.10), so they can be considered independent sources of revenue variation.
+
+The correlation between monthly revenue and expenses is weak (r = 0.28, 95% CI: 0.03 to 0.50). It is not significant after the Holm adjustment (adjusted p = 0.19), and the Spearman coefficient is lower (0.18).
+
+## 3. Correlations Without the Time Trend
+
+Variables that grow over time may be correlated only because they share a trend. This section calculates the correlations of the month-over-month changes (first differences), which removes the trend.
+
+```{r differences}
+# Correlations of month-over-month changes
+monthly_changes <- monthly %>%
+  mutate(across(all_of(monthly_variables), ~ .x - lag(.x))) %>%
+  drop_na()
+
+change_correlations <- correlation_pairs(monthly_changes, monthly_variables)
+
+as.data.frame(change_correlations)
+```
+
+```{r compare-levels-changes}
+# Comparison between the correlations of levels and of changes
+monthly_correlations %>%
+  select(variable_1, variable_2, levels = pearson) %>%
+  inner_join(select(change_correlations, variable_1, variable_2, changes = pearson),
+             by = c("variable_1", "variable_2")) %>%
+  mutate(difference = changes - levels) %>%
+  as.data.frame()
+```
+
+### Key Findings
+
+After removing the trend, the correlations between totals and their number of transactions remain very strong (0.86 for expenses and 0.80 for revenue). For revenue, the number of transactions explains the month-to-month changes better (0.80) than the average value (0.43), which is the opposite of the pattern observed in the levels.
+
+Correlations between revenue-side and expense-side variables become weaker and are no longer significant, for example between the average revenue and expense values (from 0.41 to 0.18). This indicates that part of these relationships was caused by the shared growth over time.
+
+Therefore, there is no evidence that monthly revenue and expenses move together from one month to the next (r = 0.15).
+
+## 4. Autocorrelation of Monthly Series
+
+This section evaluates whether the value of a month is related to the values of previous months, which is relevant for forecasting.
+
+The Ljung-Box test has as null hypothesis that there is no autocorrelation up to lag 12.
+
+```{r ljung-box}
+# Ljung-Box test and autocorrelation at lags 1 and 12
+bind_rows(lapply(c("revenue", "expenses", "revenue_count", "revenue_ticket"), function(v) {
+  autocorrelation <- acf(monthly[[v]], lag.max = 12, plot = FALSE)$acf
+  test <- Box.test(monthly[[v]], lag = 12, type = "Ljung-Box")
+
+  tibble(variable = v,
+         lag_1 = autocorrelation[2],
+         lag_12 = autocorrelation[13],
+         ljung_box = unname(test$statistic),
+         p_value = test$p.value)
+})) %>%
+  as.data.frame()
+
+cat("Approximate 95% limit for a single lag: +/-", round(1.96 / sqrt(nrow(monthly)), 3), "\n")
+```
+
+```{r acf-plot, fig.width = 12, fig.height = 5}
+# Autocorrelation functions of revenue and expenses
+par(mfrow = c(1, 2))
+acf(monthly$revenue, lag.max = 24, main = "Autocorrelation of Revenue")
+acf(monthly$expenses, lag.max = 24, main = "Autocorrelation of Expenses")
+```
+
+### Key Findings
+
+Monthly revenue does not show significant autocorrelation up to lag 12 (Ljung-Box p = 0.18), and neither does the number of revenue transactions (p = 0.49).
+
+Expenses have a weak but significant autocorrelation (p = 0.029, lag 1 of 0.32), and the average revenue value has the clearest temporal structure (p < 0.001, with 0.54 at lag 1 and 0.33 at lag 12).
+
+This suggests that forecasting monthly revenue only from its own past will have limited precision, which is relevant for the predictive analytics project.
+
+## 5. Transaction-Level Correlations
+
+This section analyzes the correlations between transaction characteristics. Spearman is used because amounts are skewed and some variables are ordinal.
+
+Ordinal variables are coded in order: risk band (Low = 1, Medium = 2, High = 3).
+
+```{r transaction-variables}
+# Numeric variables for the transaction-level analysis
+transaction_data <- active %>%
+  mutate(
+    risk_level = match(coalesce(customer_risk_band, supplier_risk_band),
+                       c("Low", "Medium", "High")),
+    discount_rate = discount_amount_brl / gross_amount_brl,
+    tax_rate = tax_amount_brl / (gross_amount_brl - discount_amount_brl)
+  )
+
+transaction_variables <- c("net_amount_brl", "discount_rate", "tax_rate",
+                           "payment_terms_days", "installment_total", "risk_level")
+
+transaction_correlations <- correlation_pairs(transaction_data, transaction_variables) %>%
+  select(variable_1, variable_2, spearman, spearman_p_holm) %>%
+  arrange(desc(abs(spearman)))
+
+as.data.frame(transaction_correlations)
+```
+
+Revenue and expense transactions have different amounts, so correlations in the combined data may be caused by this mixture. The next table repeats the main correlations separately for each transaction type.
+
+```{r correlations-by-type}
+# Main correlations within each transaction type
+selected_pairs <- list(c("discount_rate", "tax_rate"),
+                       c("net_amount_brl", "tax_rate"),
+                       c("tax_rate", "risk_level"))
+
+bind_rows(lapply(selected_pairs, function(pair) {
+  transaction_data %>%
+    group_by(transaction_type) %>%
+    summarise(
+      variable_1 = pair[1],
+      variable_2 = pair[2],
+      spearman = cor(.data[[pair[1]]], .data[[pair[2]]], method = "spearman"),
+      .groups = "drop"
+    )
+})) %>%
+  as.data.frame()
+
+# Average rates by transaction type
+transaction_data %>%
+  group_by(transaction_type) %>%
+  summarise(mean_discount_pct = mean(discount_rate) * 100,
+            mean_tax_pct = mean(tax_rate) * 100) %>%
+  as.data.frame()
+```
+
+```{r late-payment-correlations}
+# Correlation of each characteristic with the late payment flag
+late_data <- filter(transaction_data, !is.na(late_payment_flag))
+
+bind_rows(lapply(transaction_variables, function(v) {
+  test <- cor.test(late_data[[v]], late_data$late_payment_flag,
+                   method = "spearman", exact = FALSE)
+  tibble(variable = v, spearman = unname(test$estimate), p_value = test$p.value)
+})) %>%
+  mutate(p_value_holm = p.adjust(p_value, method = "holm")) %>%
+  arrange(desc(abs(spearman))) %>%
+  as.data.frame()
+```
+
+```{r segment-correlation}
+# Correlation between customer size and revenue value
+segment_order <- c("Individual", "Small Business", "Mid-Market", "Enterprise")
+
+revenue_data <- transaction_data %>%
+  filter(transaction_type == "Revenue") %>%
+  mutate(segment_level = match(customer_segment, segment_order))
+
+segment_test <- cor.test(revenue_data$segment_level, revenue_data$net_amount_brl,
+                         method = "spearman", exact = FALSE)
+
+cat("Spearman correlation between customer segment and revenue value:",
+    round(unname(segment_test$estimate), 3), "\n")
+cat("p-value:", format.pval(segment_test$p.value), "\n")
+```
+
+```{r segment-plot}
+# Revenue value by customer segment, ordered by size
+revenue_data %>%
+  mutate(customer_segment = factor(customer_segment, levels = segment_order)) %>%
+  ggplot(aes(x = customer_segment, y = net_amount_brl)) +
+  geom_violin(fill = "steelblue", alpha = 0.5) +
+  geom_boxplot(width = 0.15) +
+  scale_y_log10(labels = scales::label_comma()) +
+  labs(title = "Revenue Values by Customer Segment",
+       x = "Customer Segment", y = "Net Amount (BRL, log scale)")
+```
+
+### Key Findings
+
+In the combined data, the discount rate, the tax rate and the amount appear to be weakly correlated (up to 0.25). These correlations disappear within each transaction type (absolute values of 0.04 or less). They are caused by the mixture of revenue, which has higher discounts (1.58% on average) and taxes (7.51%), with expenses (0.36% and 3.49%).
+
+Among the characteristics analyzed, only the risk level has a relevant correlation with late payments (rho = 0.20). The tax rate, amount, payment terms, installments and discount rate are negligible (below 0.04) and not significant after the adjustment.
+
+Customer size is strongly correlated with revenue transaction value (rho = 0.65), consistent with the differences between segments found in the hypothesis tests.
+
+## 6. Conclusions
+
+### Main Insights
+
+- Monthly totals are driven by the number and the average value of transactions. In month-to-month changes, the number of transactions is the main driver.
+- Revenue and expenses are practically independent from month to month.
+- Part of the correlation between monthly variables is explained by the common growth over time.
+- Revenue has little autocorrelation, while the average revenue value has a clear temporal structure.
+- At the transaction level, the risk level is related to late payments and the customer segment to revenue values. Apparent correlations between taxes, discounts and amounts are caused by mixing revenue and expenses.
+
+### Limitations
+
+- Pearson and Spearman measure only linear or monotonic relationships.
+- The monthly analysis has 60 observations, and the first differences have 59.
+- The correlation between a binary variable, such as late payment, and an ordinal variable has a limited maximum value, so it should not be interpreted with the same reference as correlations between continuous variables.
+- Correlation does not imply causation, and the dataset is synthetic.
+
+### Implications for the Regression Models
+
+- The late payment model should include the risk band and the payment method.
+- The transaction value model should include the customer segment and separate revenue from expenses.
+- Net result should not be used with revenue and expenses in the same model, and totals should not be used together with their components.
