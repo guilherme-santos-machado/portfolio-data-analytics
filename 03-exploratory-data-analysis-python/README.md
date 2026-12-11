@@ -65,8 +65,8 @@ The exploratory analysis uses the monthly financial summary (60 months, January 
 - Total net result: R$ 18,039,672.34
 - Overall net profit margin: 57.06%
 - Best year: 2024 (net result of R$ 4,248,363.69)
-- Net margin declined from 63.20% (2021) to 51.77% (2025), as expenses grew approximately 48% while revenue grew approximately 13%
-- Transaction volume was stable across years, so revenue changes are mainly associated with the average transaction value
+- Net margin declined from 63.20% (2021) to 51.77% (2025), as expenses grew approximately 48% while revenue grew approximately 13%; this decline is descriptive and was not statistically confirmed in the statistical analysis in R (project 05)
+- Transaction volume was stable across years, so annual revenue changes are mainly associated with the average transaction value (month-to-month changes are driven mainly by the number of revenue transactions)
 - Outliers identified: March 2024 (high revenue and average transaction value) and December 2024 (high expenses)
 
 ## Exploratory Data Analysis – Transaction Level
@@ -108,7 +108,7 @@ This analysis combines the time dimension with categories, regions, customer seg
 
 ### Key Results
 
-- Expenses increased from 36.8% of revenue (2021) to 48.2% (2025), with a broad-based increase; Taxes and Fees grew the most (+119%)
+- Expenses increased from 36.8% of revenue (2021) to 48.2% (2025), with a broad-based increase; Taxes and Fees grew the most (+119%). The net margin decline itself was not statistically confirmed in project 05
 - The 2025 revenue decline was concentrated in Product Sales and Training
 - The South and North grew fastest in revenue, while the net margin of the Southeast fell from 69.5% to 53.7% and of the Northeast from 77.5% to 62.9%
 - Direct Sales lost revenue share (34.5% to 28.4%), while Website and Referral gained
