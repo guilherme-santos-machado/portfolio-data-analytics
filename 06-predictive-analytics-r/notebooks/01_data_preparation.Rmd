@@ -1,0 +1,322 @@
+---
+title: "Data Preparation and Baselines"
+subtitle: Financial Dataset
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 12, fig.height = 6)
+options(width = 120)
+```
+
+## Project Overview
+
+This report prepares the data for the predictive analytics project and defines the baseline performance that the models must improve on. The dataset is fictional and covers January 2021 to December 2025.
+
+Two prediction problems are addressed:
+
+1. **Late payment:** predict, when a transaction is created, the probability that it will be paid late.
+2. **Revenue forecasting:** forecast monthly revenue and expenses.
+
+### Objectives
+
+- Build the modeling dataset using only information available at the moment of prediction.
+- Separate training and test periods by time.
+- Measure the performance of simple baselines.
+
+### Methodological Notes
+
+- The training period is 2021 to 2024, and the test period is 2025. The test period is not used to fit any model or baseline.
+- Post-outcome fields (`payment_date`, `payment_status` and `days_late`) are never used as predictors.
+- The history of each customer or supplier is calculated only with payments already made before the transaction date.
+- Transactions without an observed outcome (pending and cancelled) are excluded from the late payment problem.
+- The dataset is synthetic, so findings reflect its data-generating process and not a real business.
+
+```{r libraries}
+# Data manipulation, visualization and forecasting
+library(dplyr)
+library(readr)
+library(tidyr)
+library(ggplot2)
+library(forecast)
+
+theme_set(theme_minimal(base_size = 13))
+```
+
+## 1. Late Payment Dataset
+
+This section builds the predictors of the late payment problem.
+
+```{r load-data}
+# Load datasets
+transactions <- read_csv("../../data/raw/financial_transactions.csv")
+customers <- read_csv("../../data/raw/customers.csv")
+suppliers <- read_csv("../../data/raw/suppliers.csv")
+monthly_summary <- read_csv("../../data/processed/monthly_financial_summary.csv")
+
+# Add the counterparty identifier and risk band
+base_data <- transactions %>%
+  left_join(select(customers, customer_id, customer_risk_band), by = "customer_id") %>%
+  left_join(select(suppliers, supplier_id, supplier_risk_band), by = "supplier_id") %>%
+  mutate(
+    counterparty_id = coalesce(customer_id, supplier_id),
+    risk_band = coalesce(customer_risk_band, supplier_risk_band)
+  )
+```
+
+The payment history of the counterparty may help the prediction. To avoid data leakage, only payments with a payment date earlier than the date of the new transaction are counted.
+
+```{r history-features}
+# Payments with a known outcome and the date when the outcome became known
+known_payments <- base_data %>%
+  filter(!is.na(payment_date), !is.na(late_payment_flag)) %>%
+  select(counterparty_id, payment_date, late_payment_flag)
+
+# Number of previous payments and late payments of each counterparty
+history <- base_data %>%
+  select(transaction_id, counterparty_id, transaction_date) %>%
+  left_join(known_payments,
+            by = join_by(counterparty_id, transaction_date > payment_date)) %>%
+  group_by(transaction_id) %>%
+  summarise(
+    previous_payments = sum(!is.na(late_payment_flag)),
+    previous_late = sum(late_payment_flag, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+model_data <- base_data %>%
+  left_join(history, by = "transaction_id") %>%
+  filter(!is.na(late_payment_flag)) %>%
+  mutate(
+    # Counterparties without history receive a rate of zero and are identified
+    # by the number of previous payments
+    previous_late_rate = if_else(previous_payments > 0,
+                                 previous_late / previous_payments, 0),
+    split = if_else(transaction_date < as.Date("2025-01-01"), "train", "test")
+  ) %>%
+  select(transaction_id, transaction_date, split, late_payment_flag,
+         risk_band, payment_method, payment_terms_days, net_amount_brl,
+         transaction_type, category, region, sales_channel, installment_total,
+         is_recurring, previous_payments, previous_late_rate)
+
+# Summary of the training and test periods
+model_data %>%
+  group_by(split) %>%
+  summarise(
+    transactions = n(),
+    late_payments = sum(late_payment_flag),
+    late_rate_pct = mean(late_payment_flag) * 100,
+    median_previous_payments = median(previous_payments),
+    first_date = min(transaction_date),
+    last_date = max(transaction_date)
+  ) %>%
+  arrange(desc(split)) %>%
+  as.data.frame()
+```
+
+```{r save-data}
+# Save the modeling dataset for the next reports
+write_csv(model_data, "../../data/processed/late_payment_model_data.csv")
+```
+
+```{r history-plot}
+# Late payment rate by previous late payment history (training period)
+model_data %>%
+  filter(split == "train") %>%
+  mutate(history_group = case_when(
+    previous_payments == 0 ~ "No history",
+    previous_late_rate == 0 ~ "Never late",
+    previous_late_rate <= 0.25 ~ "Late in up to 25%",
+    TRUE ~ "Late in more than 25%"
+  )) %>%
+  mutate(history_group = factor(history_group,
+                                levels = c("No history", "Never late",
+                                           "Late in up to 25%",
+                                           "Late in more than 25%"))) %>%
+  group_by(history_group) %>%
+  summarise(transactions = n(), late_rate_pct = mean(late_payment_flag) * 100) %>%
+  ggplot(aes(x = history_group, y = late_rate_pct)) +
+  geom_col(fill = "steelblue", width = 0.6) +
+  geom_text(aes(label = paste0(round(late_rate_pct, 1), "% (n = ", transactions, ")")),
+            vjust = -0.5) +
+  labs(title = "Late Payment Rate by Previous History (2021-2024)",
+       x = "Previous Payment History of the Counterparty",
+       y = "Late Payment Rate (%)") +
+  expand_limits(y = 35)
+```
+
+### Key Findings
+
+The training period has 3,951 transactions with 596 late payments (15.08%), and the test period has 903 transactions with 135 late payments (14.95%). The late payment rate is therefore similar in both periods.
+
+The previous history of the counterparty shows some association with late payments: in the training period, the rate is 12.6% for counterparties that were never late and 21.2% for those late in more than 25% of previous payments. Part of this may reflect the risk band, so the next report verifies whether the history adds information.
+
+## 2. Late Payment Baselines
+
+The baselines are simple rules calculated on the training period and evaluated on 2025:
+
+- **Constant rate:** every transaction receives the late payment rate of the training period.
+- **Rate by risk band:** the training rate of the risk band.
+- **Rate by risk band and payment method:** the training rate of each combination.
+
+The metrics are the area under the ROC curve (AUC, 0.5 means no discrimination), the Brier score and the log loss (lower values are better).
+
+```{r metrics}
+# Classification metrics
+auc <- function(actual, predicted) {
+  score <- rank(predicted)
+  positives <- sum(actual == 1)
+  negatives <- sum(actual == 0)
+  (sum(score[actual == 1]) - positives * (positives + 1) / 2) /
+    (positives * negatives)
+}
+
+brier <- function(actual, predicted) mean((predicted - actual)^2)
+
+log_loss <- function(actual, predicted) {
+  -mean(actual * log(predicted) + (1 - actual) * log(1 - predicted))
+}
+```
+
+```{r late-baselines}
+train <- filter(model_data, split == "train")
+test <- filter(model_data, split == "test")
+
+# Rates calculated on the training period
+overall_rate <- mean(train$late_payment_flag)
+
+risk_rates <- train %>%
+  group_by(risk_band) %>%
+  summarise(risk_rate = mean(late_payment_flag))
+
+risk_method_rates <- train %>%
+  group_by(risk_band, payment_method) %>%
+  summarise(risk_method_rate = mean(late_payment_flag), .groups = "drop")
+
+baseline_predictions <- test %>%
+  left_join(risk_rates, by = "risk_band") %>%
+  left_join(risk_method_rates, by = c("risk_band", "payment_method")) %>%
+  mutate(constant_rate = overall_rate)
+
+# Performance on 2025
+baselines <- c("Constant rate" = "constant_rate",
+               "Risk band" = "risk_rate",
+               "Risk band and method" = "risk_method_rate")
+
+bind_rows(lapply(names(baselines), function(name) {
+  predicted <- baseline_predictions[[baselines[[name]]]]
+  actual <- baseline_predictions$late_payment_flag
+
+  tibble(baseline = name,
+         auc = auc(actual, predicted),
+         brier = brier(actual, predicted),
+         log_loss = log_loss(actual, predicted))
+})) %>%
+  as.data.frame()
+```
+
+### Key Findings
+
+The risk band alone achieves an AUC of 0.642 on 2025, and the combination of risk band and payment method achieves 0.662, with the lowest Brier score (0.1219) and log loss (0.400).
+
+The models of the next report must be compared with this simple table of rates, and not only with the constant rate. The improvement of the Brier score over the constant rate is small (from 0.1272 to 0.1219), which shows that individual late payments are difficult to predict.
+
+## 3. Monthly Series
+
+This section separates the monthly revenue and expenses into training (48 months) and test (12 months) periods.
+
+```{r time-series}
+# Monthly time series
+revenue_series <- ts(monthly_summary$revenue_brl, start = c(2021, 1), frequency = 12)
+expense_series <- ts(monthly_summary$expenses_brl, start = c(2021, 1), frequency = 12)
+
+revenue_train <- window(revenue_series, end = c(2024, 12))
+revenue_test <- window(revenue_series, start = c(2025, 1))
+expense_train <- window(expense_series, end = c(2024, 12))
+expense_test <- window(expense_series, start = c(2025, 1))
+
+cat("Training months:", length(revenue_train), "\n")
+cat("Test months:", length(revenue_test), "\n")
+```
+
+```{r series-plot}
+# Monthly series with the test period highlighted
+monthly_summary %>%
+  mutate(date = as.Date(paste0(month, "-01"))) %>%
+  pivot_longer(c(revenue_brl, expenses_brl), names_to = "variable",
+               values_to = "value") %>%
+  ggplot(aes(x = date, y = value, color = variable)) +
+  annotate("rect", xmin = as.Date("2025-01-01"), xmax = as.Date("2025-12-01"),
+           ymin = -Inf, ymax = Inf, alpha = 0.1) +
+  geom_line(linewidth = 0.8) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(title = "Monthly Revenue and Expenses (shaded area: test period)",
+       x = "Month", y = "Amount (BRL)", color = "")
+```
+
+## 4. Forecasting Baselines
+
+The baselines forecast the 12 months of 2025 using only the data until December 2024:
+
+- **Mean:** average of the training period.
+- **Naive:** value of the last month.
+- **Seasonal naive:** value of the same month in 2024.
+- **Drift:** last value plus the average change of the training period.
+
+The metrics are the mean absolute error (MAE), the root mean squared error (RMSE) and the mean absolute percentage error (MAPE).
+
+```{r forecast-baselines}
+# Function to evaluate the baseline forecasts of a series
+evaluate_baselines <- function(train_series, test_series, variable) {
+  forecasts <- list(
+    "Mean" = meanf(train_series, h = 12),
+    "Naive" = naive(train_series, h = 12),
+    "Seasonal naive" = snaive(train_series, h = 12),
+    "Drift" = rwf(train_series, h = 12, drift = TRUE)
+  )
+
+  bind_rows(lapply(names(forecasts), function(name) {
+    error <- as.numeric(test_series) - as.numeric(forecasts[[name]]$mean)
+
+    tibble(variable = variable,
+           baseline = name,
+           mae = mean(abs(error)),
+           rmse = sqrt(mean(error^2)),
+           mape_pct = mean(abs(error) / as.numeric(test_series)) * 100)
+  }))
+}
+
+forecast_baselines <- bind_rows(
+  evaluate_baselines(revenue_train, revenue_test, "Revenue"),
+  evaluate_baselines(expense_train, expense_test, "Expenses")
+) %>%
+  arrange(variable, rmse)
+
+as.data.frame(forecast_baselines)
+```
+
+### Key Findings
+
+For revenue, the mean of the training period is the best baseline (RMSE of R$ 76,382 and MAPE of 12.4%), which is consistent with the weak temporal structure found in the correlation analysis.
+
+For expenses, the seasonal naive method is the best baseline (RMSE of R$ 51,510 and MAPE of 17.3%). The naive and drift methods perform poorly (MAPE above 70%) because they start from December 2024, an exceptionally high expense month.
+
+## 5. Conclusions
+
+### Main Insights
+
+- The data for late payment prediction uses only information available when the transaction is created, including the payment history of the counterparty.
+- The reference for late payment models is an AUC of 0.662 and a Brier score of 0.1219 on 2025.
+- The reference for forecasting is a MAPE of 12.4% for revenue (mean) and 17.3% for expenses (seasonal naive).
+
+### Limitations
+
+- The 2025 test excludes pending transactions, whose outcome is not yet known.
+- The training period includes some outcomes of late 2024 transactions that would only be known in early 2025.
+- The forecasting test has only one year (12 months), so the ranking of methods may change with other periods.
+- The dataset is synthetic, so findings reflect its data-generating process and not a real business.
