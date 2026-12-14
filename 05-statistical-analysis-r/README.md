@@ -14,7 +14,7 @@
 - R Markdown
 
 ## Project Status
-In development. Descriptive statistics, hypothesis testing and correlation analysis completed.
+Completed. Descriptive statistics, hypothesis testing, correlation analysis and regression models.
 
 ## Descriptive Statistics
 
@@ -78,6 +78,24 @@ This analysis measures the relationships between monthly variables and between t
 - Apparent correlations between taxes, discounts and amounts disappear within each transaction type
 - The risk level is the only characteristic with a relevant correlation with late payments (rho = 0.20), and customer size is strongly correlated with revenue values (rho = 0.65)
 
+## Regression Models
+
+This analysis quantifies the relationships identified in the previous steps with explanatory models. It is documented in `notebooks/04_regression_models.Rmd`, with a PDF version in `notebooks/04_regression_models.pdf`.
+
+### Analyses Performed
+
+- Nested logistic regression models for late payment, with likelihood ratio tests, odds ratios, predicted probabilities and calibration
+- Linear regression of revenue and expense transaction values on a logarithmic scale, with residual diagnostics
+- Linear time trend of monthly revenue and expenses
+
+### Key Results
+
+- The risk band and the payment method explain late payments; the other characteristics do not add information (p = 0.88)
+- Compared with Low risk, the odds of late payment are 2.59 times higher for Medium and 4.80 times higher for High risk; compared with PIX, they are 2.12 times higher for Boleto
+- The model has modest discrimination (AUC = 0.67, measured on the same data used to fit it)
+- The customer segment explains approximately 41.5% of the variation in revenue values (log scale); the typical Enterprise value is 3.61 times the Individual value
+- Monthly revenue grows by approximately R$ 2,043 and expenses by R$ 1,786 per month
+
 ### Next Steps
 
-- Regression models.
+- Predictive analytics project: evaluate late payment models on a later period and compare revenue forecasting methods with simple baselines.
