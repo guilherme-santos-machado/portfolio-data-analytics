@@ -1,0 +1,335 @@
+---
+title: "Regression Models"
+subtitle: Financial Dataset
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 12, fig.height = 6)
+options(width = 120)
+```
+
+## Project Overview
+
+This report develops regression models for the fictional financial dataset (January 2021 to December 2025), based on the results of the hypothesis tests and the correlation analysis.
+
+### Objectives
+
+- Quantify the effect of the risk band and the payment method on the probability of late payment.
+- Quantify the effect of the customer segment on revenue transaction values.
+- Verify whether other characteristics add information to these models.
+- Estimate the time trend of monthly revenue and expenses.
+
+### Methodological Notes
+
+- The models are explanatory. Their purpose is to interpret relationships. Out-of-sample prediction belongs to the predictive analytics project.
+- Only characteristics known when the transaction is created are used as predictors of late payment.
+- Cancelled transactions are excluded.
+- The significance level is 0.05.
+- The dataset is synthetic, so findings reflect its data-generating process and not a real business.
+
+```{r libraries}
+# Data manipulation, visualization and model outputs
+library(dplyr)
+library(readr)
+library(tidyr)
+library(ggplot2)
+library(broom)
+
+theme_set(theme_minimal(base_size = 13))
+```
+
+## 1. Dataset Preparation
+
+```{r load-data}
+# Load datasets
+transactions <- read_csv("../../data/raw/financial_transactions.csv")
+customers <- read_csv("../../data/raw/customers.csv")
+suppliers <- read_csv("../../data/raw/suppliers.csv")
+monthly_summary <- read_csv("../../data/processed/monthly_financial_summary.csv")
+
+# Add counterparty attributes and define reference categories
+active <- transactions %>%
+  filter(payment_status != "Cancelled") %>%
+  left_join(select(customers, customer_id, customer_segment, customer_risk_band),
+            by = "customer_id") %>%
+  left_join(select(suppliers, supplier_id, supplier_risk_band),
+            by = "supplier_id") %>%
+  mutate(
+    risk_band = factor(coalesce(customer_risk_band, supplier_risk_band),
+                       levels = c("Low", "Medium", "High")),
+    payment_method = relevel(factor(payment_method), ref = "PIX"),
+    customer_segment = factor(customer_segment,
+                              levels = c("Individual", "Small Business",
+                                         "Mid-Market", "Enterprise")),
+    log_amount = log(net_amount_brl)
+  )
+
+# Transactions with observed payment outcome
+outcomes <- filter(active, !is.na(late_payment_flag))
+
+cat("Transactions used in the late payment models:", nrow(outcomes), "\n")
+cat("Late payments:", sum(outcomes$late_payment_flag), "\n")
+```
+
+## 2. Logistic Regression for Late Payment
+
+This section models the probability of late payment. The models are built in steps, and the likelihood ratio test verifies whether each group of predictors improves the model.
+
+The reference categories are Low risk and PIX.
+
+```{r logistic-models}
+# Nested logistic regression models
+model_null <- glm(late_payment_flag ~ 1, data = outcomes, family = binomial)
+model_risk <- update(model_null, . ~ . + risk_band)
+model_main <- update(model_risk, . ~ . + payment_method)
+model_full <- update(model_main, . ~ . + factor(payment_terms_days) + log_amount +
+                       transaction_type + region + sales_channel +
+                       factor(installment_total) + is_recurring)
+model_interaction <- update(model_main, . ~ . + risk_band:payment_method)
+
+# Likelihood ratio tests
+anova(model_null, model_risk, model_main, model_full, test = "Chisq")
+anova(model_main, model_interaction, test = "Chisq")
+```
+
+```{r logistic-fit}
+# Function to calculate the area under the ROC curve
+auc <- function(model, outcome) {
+  score <- rank(fitted(model))
+  positives <- sum(outcome == 1)
+  negatives <- sum(outcome == 0)
+  (sum(score[outcome == 1]) - positives * (positives + 1) / 2) /
+    (positives * negatives)
+}
+
+# Fit measures of each model
+models <- list("Risk band" = model_risk, "Risk band + method" = model_main,
+               "All characteristics" = model_full,
+               "Risk band x method" = model_interaction)
+
+bind_rows(lapply(names(models), function(name) {
+  fit <- models[[name]]
+  tibble(model = name,
+         parameters = length(coef(fit)),
+         aic = AIC(fit),
+         mcfadden_r2 = as.numeric(1 - logLik(fit) / logLik(model_null)),
+         auc = auc(fit, outcomes$late_payment_flag))
+})) %>%
+  as.data.frame()
+```
+
+```{r odds-ratios}
+# Odds ratios of the main model with 95% confidence intervals
+odds_ratios <- tidy(model_main, conf.int = TRUE, exponentiate = TRUE)
+
+as.data.frame(odds_ratios)
+```
+
+```{r odds-ratios-plot}
+# Odds ratios of the main model
+odds_ratios %>%
+  filter(term != "(Intercept)") %>%
+  mutate(term = sub("risk_band", "Risk: ", sub("payment_method", "Method: ", term))) %>%
+  ggplot(aes(x = estimate, y = reorder(term, estimate))) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_pointrange(aes(xmin = conf.low, xmax = conf.high), color = "steelblue") +
+  scale_x_log10() +
+  labs(title = "Odds Ratios of Late Payment (Reference: Low Risk and PIX)",
+       x = "Odds Ratio (log scale)", y = "")
+```
+
+```{r predicted-probabilities}
+# Predicted probability of late payment by risk band and payment method
+probabilities <- expand_grid(
+  risk_band = factor(levels(outcomes$risk_band), levels = levels(outcomes$risk_band)),
+  payment_method = factor(levels(outcomes$payment_method),
+                          levels = levels(outcomes$payment_method))
+)
+
+probabilities$probability_pct <- predict(model_main, probabilities,
+                                         type = "response") * 100
+
+probabilities %>%
+  pivot_wider(names_from = risk_band, values_from = probability_pct) %>%
+  as.data.frame()
+```
+
+```{r calibration}
+# Observed and predicted late payment rate by predicted probability group
+outcomes %>%
+  mutate(predicted = fitted(model_main), group = ntile(predicted, 5)) %>%
+  group_by(group) %>%
+  summarise(transactions = n(),
+            predicted_pct = mean(predicted) * 100,
+            observed_pct = mean(late_payment_flag) * 100) %>%
+  as.data.frame()
+```
+
+### Key Findings
+
+The risk band (deviance = 192.82, df = 2) and the payment method (deviance = 38.77, df = 4) significantly improve the model (p < 0.001). Adding all other characteristics does not improve it (p = 0.88), and there is no significant interaction between risk band and payment method (p = 0.18). The model with risk band and payment method is therefore preferred, and it has the lowest AIC.
+
+Holding the payment method constant, the odds of late payment are 2.59 times higher for Medium risk (95% CI: 2.13 to 3.16) and 4.80 times higher for High risk (3.79 to 6.08) than for Low risk.
+
+Holding the risk band constant, compared with PIX the odds are 2.12 times higher for Boleto (1.66 to 2.71), 1.61 times for Bank Transfer (1.27 to 2.05) and 1.46 times for Credit Card (1.11 to 1.91). The difference for Direct Debit is not significant (p = 0.057).
+
+The predicted probability of late payment ranges from 5.2% (Low risk paying with PIX) to 36.0% (High risk paying with Boleto).
+
+The predicted rates are close to the observed rates in the five probability groups. However, the discrimination is modest (AUC = 0.67, McFadden R-squared = 0.056): the model describes groups of transactions well, but does not identify with precision which individual payment will be late. These measures were calculated on the same data used to fit the model.
+
+## 3. Linear Regression for Transaction Values
+
+This section models the logarithm of the transaction value. With a logarithmic response, the exponential of a coefficient is the ratio between the typical value of a category and the reference category.
+
+Revenue and expenses are modeled separately, because the customer segment exists only for revenue.
+
+```{r revenue-models}
+revenue <- filter(active, transaction_type == "Revenue")
+
+# Revenue models: segment only and with additional characteristics
+revenue_segment <- lm(log_amount ~ customer_segment, data = revenue)
+revenue_full <- update(revenue_segment, . ~ . + region + category + sales_channel)
+
+# Partial F test for the additional characteristics
+anova(revenue_segment, revenue_full)
+
+bind_rows(
+  mutate(glance(revenue_segment), model = "Segment"),
+  mutate(glance(revenue_full), model = "Segment + region + category + channel")
+) %>%
+  select(model, r.squared, adj.r.squared, sigma, AIC) %>%
+  as.data.frame()
+```
+
+```{r revenue-coefficients}
+# Coefficients of the segment model as ratios against Individual customers
+tidy(revenue_segment, conf.int = TRUE) %>%
+  mutate(ratio = exp(estimate), ratio_low = exp(conf.low),
+         ratio_high = exp(conf.high)) %>%
+  select(term, ratio, ratio_low, ratio_high, p.value) %>%
+  as.data.frame()
+```
+
+```{r expense-model}
+# Expense model with category and region
+expenses <- filter(active, transaction_type == "Expense")
+
+expense_model <- lm(log_amount ~ category + region, data = expenses)
+
+glance(expense_model) %>%
+  select(r.squared, adj.r.squared, statistic, p.value) %>%
+  as.data.frame()
+```
+
+### Residual Diagnostics
+
+```{r residual-tests}
+# Normality and constant variance of the residuals of the segment model
+shapiro.test(residuals(revenue_segment))
+
+# Breusch-Pagan test (studentized version)
+auxiliary <- lm(residuals(revenue_segment)^2 ~ customer_segment, data = revenue)
+bp_statistic <- nrow(revenue) * summary(auxiliary)$r.squared
+bp_df <- length(coef(auxiliary)) - 1
+
+cat("Breusch-Pagan statistic:", round(bp_statistic, 3),
+    "| df:", bp_df,
+    "| p-value:", format.pval(pchisq(bp_statistic, bp_df, lower.tail = FALSE)), "\n")
+```
+
+```{r residual-plots}
+# Residual diagnostics of the segment model
+par(mfrow = c(1, 2))
+plot(fitted(revenue_segment), residuals(revenue_segment),
+     main = "Residuals vs Fitted", xlab = "Fitted log value", ylab = "Residual")
+abline(h = 0, col = "red")
+qqnorm(residuals(revenue_segment), main = "Q-Q Plot of Residuals")
+qqline(residuals(revenue_segment), col = "red")
+```
+
+### Key Findings
+
+The customer segment alone explains approximately 41.5% of the variation in the logarithm of revenue values. Region, category and sales channel do not add information (partial F test, p = 0.37).
+
+The typical Individual transaction (geometric mean) is R$ 4,261. Compared with it, the typical value is 1.43 times higher for Small Business (95% CI: 1.34 to 1.52), 2.30 times for Mid-Market (2.16 to 2.45) and 3.61 times for Enterprise (3.37 to 3.86).
+
+The residuals show no evidence of departure from normality (Shapiro-Wilk p = 0.42) or of non-constant variance (Breusch-Pagan p = 0.98), so the assumptions of the model are adequate.
+
+Category and region do not explain expense values (R-squared = 0.004, p = 0.73).
+
+## 4. Monthly Time Trend
+
+This section estimates the linear trend of monthly revenue and expenses. Since observations are ordered in time, the residuals are checked for autocorrelation with the Ljung-Box test.
+
+```{r trend-models}
+# Linear trend of monthly revenue and expenses
+monthly <- monthly_summary %>%
+  mutate(month_index = row_number())
+
+bind_rows(lapply(c("revenue_brl", "expenses_brl"), function(v) {
+  model <- lm(reformulate("month_index", v), data = monthly)
+  slope <- tidy(model, conf.int = TRUE) %>% filter(term == "month_index")
+
+  tibble(variable = v,
+         monthly_slope = slope$estimate,
+         slope_low = slope$conf.low,
+         slope_high = slope$conf.high,
+         p_value = slope$p.value,
+         r_squared = summary(model)$r.squared,
+         residual_ljung_box_p = Box.test(residuals(model), lag = 12,
+                                         type = "Ljung-Box")$p.value)
+})) %>%
+  as.data.frame()
+```
+
+```{r trend-plot}
+# Monthly revenue and expenses with linear trend
+monthly %>%
+  pivot_longer(c(revenue_brl, expenses_brl), names_to = "variable",
+               values_to = "value") %>%
+  ggplot(aes(x = month_index, y = value, color = variable)) +
+  geom_line() +
+  geom_smooth(method = "lm", se = TRUE) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  scale_x_continuous(breaks = seq(1, 60, by = 12),
+                     labels = c("2021", "2022", "2023", "2024", "2025")) +
+  labs(title = "Monthly Revenue and Expenses with Linear Trend",
+       x = "Year", y = "Amount (BRL)", color = "")
+```
+
+### Key Findings
+
+Monthly revenue increased on average by approximately R$ 2,043 per month (95% CI: R$ 594 to R$ 3,492), and expenses by R$ 1,786 per month (R$ 900 to R$ 2,671). Both trends are significant, and the residuals show no evidence of autocorrelation (Ljung-Box p = 0.15 and 0.28).
+
+In relation to their monthly averages, expenses grew approximately twice as fast as revenue (about 0.8% against 0.4% per month), but this comparison is descriptive.
+
+The linear trend explains only 12% of the variation in revenue and 22% in expenses, so the trend alone is not sufficient for forecasting.
+
+## 5. Conclusions
+
+### Main Insights
+
+- The probability of late payment is explained by the counterparty risk band and the payment method. Other characteristics do not add information.
+- High risk has 4.80 times the odds of late payment of Low risk, and Boleto has 2.12 times the odds of PIX.
+- The customer segment explains a large part of revenue transaction values, while expense values are not explained by category or region.
+- Revenue and expenses have positive linear trends, with considerable variation around them.
+
+### Limitations
+
+- The models are evaluated on the same data used to fit them. Out-of-sample performance is not measured.
+- Transactions of the same customer or supplier are treated as independent.
+- The late payment model has modest discrimination, so it should not be used for individual decisions.
+- The linear trend does not include seasonality and should not be extrapolated far beyond the observed period.
+- The dataset is synthetic, so findings reflect its data-generating process and not a real business.
+
+### Implications for the Predictive Analytics Project
+
+- Use the risk band and the payment method as the baseline model for late payment, and verify whether more complex methods improve on an AUC of 0.67.
+- Evaluate the models on data from a later period than the training data.
+- Compare time series forecasting methods with simple baselines, given the weak temporal structure of revenue.
