@@ -13,7 +13,7 @@
 - Random Forest
 
 ## Project Status
-In development. Data preparation and baselines completed.
+In development. Data preparation, baselines and late payment models completed.
 
 ## Data Preparation and Baselines
 
@@ -33,7 +33,25 @@ This step prepares the data for late payment prediction and revenue forecasting,
 - Best revenue baseline: mean of the training period (MAPE of 12.4%)
 - Best expense baseline: seasonal naive (MAPE of 17.3%)
 
+## Late Payment Models
+
+This step develops models to predict late payment when a transaction is created. It is documented in `notebooks/02_late_payment_models.Rmd`, with a PDF version in `notebooks/02_late_payment_models.pdf`.
+
+### Analyses Performed
+
+- Three logistic regression models with increasing numbers of predictors (risk and method, plus payment history, and all predictors)
+- Random Forest with `mtry` and `min_n` selected by 5-fold cross-validation
+- Comparison of all models with the baselines on the 2025 test period (AUC, Brier score and log loss)
+- Permutation importance and calibration by groups of predicted probability
+
+### Key Results
+
+- No model improves on the baseline rate by risk band and payment method (AUC = 0.662)
+- Logistic regression with risk and method is equivalent (AUC = 0.660) and provides interpretable odds ratios
+- Payment history adds almost nothing (cross-validated AUC of 0.676 against 0.672, within the standard error)
+- Using all predictors (AUC = 0.637) and the Random Forest (AUC = 0.607) perform worse than the simpler models
+- The model orders risk correctly (observed late rates from 6.1% to 25.6% across five groups), but underestimates the 2025 rate (13.1% predicted against 14.95% observed)
+
 ### Next Steps
 
-- Late payment models (logistic regression and Random Forest).
 - Revenue and expense forecasting (ETS and ARIMA).
