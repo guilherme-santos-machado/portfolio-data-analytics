@@ -1,0 +1,354 @@
+---
+title: "Late Payment Prediction Models"
+subtitle: Financial Dataset
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 12, fig.height = 6)
+options(width = 120)
+```
+
+## Project Overview
+
+This report develops models to predict, when a transaction is created, the probability that it will be paid late. The modeling dataset and the time-based split (training from 2021 to 2024 and test in 2025) were prepared in `01_data_preparation.Rmd`.
+
+### Objectives
+
+- Compare logistic regression models with increasing numbers of predictors.
+- Train a Random Forest with hyperparameters selected by cross-validation.
+- Evaluate all models on 2025 and compare them with the baselines.
+- Check whether the predicted probabilities are well calibrated.
+
+### Methodological Notes
+
+- The test period (2025) is used only once, to evaluate the final models. Model selection uses 5-fold cross-validation on the training period.
+- Cross-validation folds are random, so they do not reproduce the time order. The 2025 test is the more realistic estimate.
+- The metrics are the area under the ROC curve (AUC, 0.5 means no discrimination), the Brier score and the log loss (lower values are better).
+- The dataset is synthetic, so findings reflect its data-generating process and not a real business.
+
+```{r libraries}
+# Modeling, data manipulation and visualization
+library(tidymodels)
+library(dplyr)
+library(readr)
+library(ggplot2)
+
+tidymodels_prefer()
+theme_set(theme_minimal(base_size = 13))
+set.seed(2025)
+```
+
+## 1. Data and Metrics
+
+This section loads the modeling dataset and defines the evaluation metrics.
+
+```{r load-data}
+# Load the modeling dataset created in the previous report
+model_data <- read_csv("../../data/processed/late_payment_model_data.csv") %>%
+  mutate(
+    late = factor(late_payment_flag, levels = c(1, 0), labels = c("late", "on_time")),
+    log_amount = log(net_amount_brl),
+    is_recurring = factor(is_recurring),
+    across(c(risk_band, payment_method, transaction_type, category, region,
+             sales_channel), factor)
+  ) %>%
+  select(-late_payment_flag, -net_amount_brl, -transaction_id)
+
+train <- filter(model_data, split == "train") %>% select(-split, -transaction_date)
+test <- filter(model_data, split == "test") %>% select(-split, -transaction_date)
+
+cat("Training transactions:", nrow(train), "\n")
+cat("Test transactions:", nrow(test), "\n")
+```
+
+```{r metrics}
+# Classification metrics (probability of the "late" class)
+auc <- function(actual, predicted) {
+  actual <- as.integer(actual == "late")
+  score <- rank(predicted)
+  positives <- sum(actual == 1)
+  negatives <- sum(actual == 0)
+  (sum(score[actual == 1]) - positives * (positives + 1) / 2) /
+    (positives * negatives)
+}
+
+brier <- function(actual, predicted) mean((predicted - (actual == "late"))^2)
+
+log_loss <- function(actual, predicted) {
+  y <- as.integer(actual == "late")
+  -mean(y * log(predicted) + (1 - y) * log(1 - predicted))
+}
+
+evaluate <- function(actual, predicted, model) {
+  tibble(model = model,
+         auc = auc(actual, predicted),
+         brier = brier(actual, predicted),
+         log_loss = log_loss(actual, predicted))
+}
+```
+
+## 2. Logistic Regression
+
+Three logistic regression models are compared:
+
+- **Risk and method:** the model selected in the statistical analysis project.
+- **Plus history:** adds the previous payment history of the counterparty.
+- **All predictors:** adds transaction characteristics (amount, terms, type, category, region, channel, installments and recurrence).
+
+```{r logistic-models}
+# Predictor sets of each logistic model
+predictor_sets <- list(
+  "Logistic: risk and method" = c("risk_band", "payment_method"),
+  "Logistic: plus history" = c("risk_band", "payment_method", "previous_payments",
+                               "previous_late_rate"),
+  "Logistic: all predictors" = setdiff(names(train), "late")
+)
+
+# Fit a logistic regression with a given set of predictors
+fit_logistic <- function(data, predictors) {
+  recipe(late ~ ., data = select(data, late, all_of(predictors))) %>%
+    step_novel(all_nominal_predictors()) %>%
+    step_normalize(all_numeric_predictors()) %>%
+    step_dummy(all_nominal_predictors()) %>%
+    step_zv(all_predictors()) %>%
+    workflow(logistic_reg()) %>%
+    fit(data = data)
+}
+
+logistic_fits <- lapply(predictor_sets, fit_logistic, data = train)
+
+# Performance on the training period and on 2025
+logistic_results <- bind_rows(lapply(names(logistic_fits), function(name) {
+  predicted <- predict(logistic_fits[[name]], test, type = "prob")$.pred_late
+  evaluate(test$late, predicted, name)
+}))
+
+as.data.frame(logistic_results)
+```
+
+```{r logistic-cv}
+# 5-fold cross-validated AUC on the training period
+folds <- vfold_cv(train, v = 5, strata = late)
+
+logistic_cv <- bind_rows(lapply(names(predictor_sets), function(name) {
+  recipe(late ~ ., data = select(train, late, all_of(predictor_sets[[name]]))) %>%
+    step_novel(all_nominal_predictors()) %>%
+    step_normalize(all_numeric_predictors()) %>%
+    step_dummy(all_nominal_predictors()) %>%
+    step_zv(all_predictors()) %>%
+    workflow(logistic_reg()) %>%
+    fit_resamples(folds, metrics = metric_set(roc_auc)) %>%
+    collect_metrics() %>%
+    transmute(model = name, cv_auc = mean, cv_auc_se = std_err)
+}))
+
+as.data.frame(logistic_cv)
+```
+
+The coefficients of the model with history show which predictors carry information after controlling for the risk band and the payment method.
+
+```{r logistic-coefficients}
+# Odds ratios of late payment for the model with history. The model estimates the
+# odds of the "on_time" class, so the estimates are inverted. The reference levels
+# are High risk and Bank Transfer, and numeric predictors (previous payments and late rate) are standardized.
+logistic_fits[["Logistic: plus history"]] %>%
+  extract_fit_parsnip() %>%
+  tidy(conf.int = TRUE, exponentiate = TRUE) %>%
+  filter(term != "(Intercept)") %>%
+  transmute(term,
+            odds_ratio_late = 1 / estimate,
+            ci_low = 1 / conf.high,
+            ci_high = 1 / conf.low,
+            p.value) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+  as.data.frame()
+```
+
+### Key Findings
+
+On 2025, the three logistic models reach an AUC of 0.660 (risk and method), 0.660 (plus history) and 0.637 (all predictors). Adding the history of the counterparty does not improve the test performance, and adding all transaction characteristics makes it worse, which indicates overfitting to noise.
+
+In cross-validation, the history adds only 0.0035 of AUC (0.676 against 0.672), which is smaller than the standard error of about 0.011. In the model with history, the odds of late payment are 0.88 times lower per standard deviation of previous payments (p = 0.012), and the previous late rate is not significant (p = 0.086).
+
+The odds ratios agree with the statistical analysis project: compared with High risk, the odds of late payment are 0.23 times for Low and 0.62 times for Medium risk, and PIX has lower odds than Bank Transfer (0.63 times) while Boleto has higher odds (1.32 times).
+
+## 3. Random Forest
+
+The Random Forest has 500 trees. The number of predictors tried at each split (`mtry`) and the minimum node size (`min_n`) are selected by 5-fold cross-validation using the AUC.
+
+```{r random-forest-tuning}
+# Random Forest with all predictors
+forest_recipe <- recipe(late ~ ., data = train) %>%
+  step_novel(all_nominal_predictors()) %>%
+  step_zv(all_predictors())
+
+forest_spec <- rand_forest(trees = 500, mtry = tune(), min_n = tune()) %>%
+  set_engine("ranger", importance = "permutation", seed = 2025) %>%
+  set_mode("classification")
+
+forest_workflow <- workflow(forest_recipe, forest_spec)
+
+forest_grid <- expand_grid(mtry = c(2, 4, 6), min_n = c(10, 30, 60))
+
+forest_tuning <- tune_grid(forest_workflow, resamples = folds, grid = forest_grid,
+                           metrics = metric_set(roc_auc))
+
+collect_metrics(forest_tuning) %>%
+  select(mtry, min_n, cv_auc = mean, cv_auc_se = std_err) %>%
+  arrange(desc(cv_auc)) %>%
+  as.data.frame()
+```
+
+```{r random-forest-final}
+# Final Random Forest with the best hyperparameters, fitted on the training period
+best_forest <- select_best(forest_tuning, metric = "roc_auc")
+print(as.data.frame(best_forest))
+
+forest_fit <- forest_workflow %>%
+  finalize_workflow(best_forest) %>%
+  fit(data = train)
+
+forest_prediction <- predict(forest_fit, test, type = "prob")$.pred_late
+forest_results <- evaluate(test$late, forest_prediction, "Random Forest")
+
+as.data.frame(forest_results)
+```
+
+```{r importance-plot}
+# Permutation importance of the Random Forest (training period)
+importance <- extract_fit_engine(forest_fit)$variable.importance
+
+importance_table <- tibble(variable = names(importance), importance = importance) %>%
+  arrange(desc(importance))
+
+as.data.frame(importance_table)
+
+importance_table %>%
+  ggplot(aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Random Forest: Permutation Importance",
+       x = "", y = "Importance (decrease in accuracy when permuted)")
+```
+
+### Key Findings
+
+The best hyperparameters are `mtry` = 6 and `min_n` = 60, and the cross-validated AUC improves with larger minimum node sizes (from 0.632 to 0.653). This shows that the forest needs strong regularization, because most of the signal is simple.
+
+The Random Forest reaches an AUC of 0.607 on 2025, lower than the logistic models and the baseline. Its Brier score (0.1278) and log loss (0.424) are worse than the constant rate.
+
+The permutation importance is concentrated on the risk band (0.0086), followed by the history variables (0.0019 and 0.0014) and the payment method (0.0013). The transaction characteristics have importance close to zero or negative.
+
+## 4. Comparison on 2025
+
+The table compares all models with the baselines of the previous report, all evaluated on the 2025 transactions.
+
+```{r baseline-predictions}
+# Baselines rebuilt from the training period (same definition as the previous report)
+train_rates <- train %>%
+  mutate(late_flag = as.integer(late == "late"))
+
+risk_method_rates <- train_rates %>%
+  group_by(risk_band, payment_method) %>%
+  summarise(rate = mean(late_flag), .groups = "drop")
+
+baseline_prediction <- test %>%
+  left_join(risk_method_rates, by = c("risk_band", "payment_method")) %>%
+  pull(rate)
+
+constant_prediction <- rep(mean(train_rates$late_flag), nrow(test))
+```
+
+```{r comparison}
+comparison <- bind_rows(
+  evaluate(test$late, constant_prediction, "Baseline: constant rate"),
+  evaluate(test$late, baseline_prediction, "Baseline: risk band and method"),
+  logistic_results,
+  forest_results
+) %>%
+  arrange(desc(auc))
+
+as.data.frame(comparison)
+```
+
+```{r comparison-plot}
+comparison %>%
+  ggplot(aes(x = reorder(model, auc), y = auc)) +
+  geom_col(fill = "steelblue", width = 0.6) +
+  geom_text(aes(label = round(auc, 3)), hjust = -0.2) +
+  coord_flip() +
+  labs(title = "AUC on the 2025 Test Period", x = "", y = "AUC") +
+  expand_limits(y = 0.75)
+```
+
+### Key Findings
+
+No model improves on the simple table of rates by risk band and payment method (AUC of 0.662, Brier score of 0.1219 and log loss of 0.400). The logistic regression with risk and method is practically equivalent (AUC of 0.660), and it also provides odds ratios that can be interpreted.
+
+The more flexible models perform worse on the test period, so the information available at the creation of the transaction is limited to the risk band and the payment method.
+
+## 5. Calibration
+
+A model is well calibrated when the predicted probabilities match the observed late payment rates. The transactions of 2025 are divided into five groups of similar size according to the predicted probability of the best model by AUC.
+
+```{r calibration}
+best_model <- comparison %>% filter(!grepl("Baseline", model)) %>% slice(1) %>% pull(model)
+cat("Best model:", best_model, "\n\n")
+
+best_prediction <- if (best_model == "Random Forest") {
+  forest_prediction
+} else {
+  predict(logistic_fits[[best_model]], test, type = "prob")$.pred_late
+}
+
+calibration <- tibble(predicted = best_prediction,
+                      observed = as.integer(test$late == "late")) %>%
+  mutate(group = ntile(predicted, 5)) %>%
+  group_by(group) %>%
+  summarise(transactions = n(),
+            mean_predicted_pct = mean(predicted) * 100,
+            observed_pct = mean(observed) * 100)
+
+as.data.frame(calibration)
+```
+
+```{r calibration-plot}
+calibration %>%
+  ggplot(aes(x = mean_predicted_pct, y = observed_pct)) +
+  geom_abline(linetype = "dashed", color = "gray50") +
+  geom_point(size = 3, color = "steelblue") +
+  geom_line(color = "steelblue") +
+  labs(title = paste("Calibration on 2025:", best_model),
+       x = "Mean Predicted Probability (%)", y = "Observed Late Payment Rate (%)")
+```
+
+### Key Findings
+
+The model with history underestimates late payments in all five groups: the mean predicted probability is 13.1% against an observed rate of 14.95%, and the gap is largest in the middle groups (12.0% predicted against 14.9% observed, and 17.0% against 19.4%).
+
+The ordering of the groups is correct (the observed rate grows from 6.1% to 25.6%), but the probabilities should be recalibrated before use. This agrees with the shift of the history variables in 2025, when counterparties have more previous payments than in the training period.
+
+## 6. Conclusions
+
+### Main Insights
+
+- The risk band and the payment method contain almost all the predictive information for late payment, and a table of rates by these two variables is the best model on 2025 (AUC of 0.662).
+- Logistic regression with the same predictors is equivalent (AUC of 0.660), with the advantage of interpretable odds ratios.
+- The payment history, the transaction characteristics and a Random Forest do not improve the prediction and can make it worse.
+- The ordering of risk is useful (observed late rates from 6.1% to 25.6% across the five predicted groups), but the discrimination is modest.
+
+### Limitations
+
+- The AUC differences between the top models are smaller than the uncertainty of a 903-transaction test period, so they should not be interpreted as a strict ranking.
+- Only one test period was used, and the history variables changed their distribution in 2025.
+- The dataset is synthetic, so the lack of signal in additional predictors reflects its data-generating process and may not occur in real data.
+
+### Next Steps
+
+- Forecast monthly revenue and expenses with ETS and ARIMA (next report).
